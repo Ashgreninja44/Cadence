@@ -228,6 +228,281 @@ export async function fetchLyricsWaterfall(
   };
 }
 
+const BANNED_VIDEO_PATTERNS: RegExp[] = [
+  /\bofficial\s+video\b/i,
+  /\bofficial\s+music\s+video\b/i,
+  /\bmusic\s+video\b/i,
+  /\bm\.?v\.?\b/i,
+  /\bshort\s+film\b/i,
+  /\blive\b/i,
+  /\bcover\b/i,
+  /\bremix\b/i,
+  /\bslowed\b/i,
+  /\binstrumental\b/i,
+  /\bkaraoke\b/i,
+  /\bsped\s+up\b/i,
+  /\bnightcore\b/i,
+  /#shorts\b/i,
+];
+
+const PIPED_INSTANCES = [
+  "https://pipedapi.kavin.rocks",
+  "https://pipedapi.adminforge.de",
+  "https://api.piped.private.coffee",
+  "https://pipedapi.leptons.xyz",
+];
+
+const INVIDIOUS_INSTANCES = [
+  "https://inv.nadeko.net",
+  "https://yewtu.be",
+];
+
+function extractIdFromUrlOrId(value?: string): string | null {
+  if (!value) return null;
+  if (/^[a-zA-Z0-9_-]{11}$/.test(value)) return value;
+  const match = value.match(/(?:v=|\/watch\?v=|youtu\.be\/)([a-zA-Z0-9_-]{11})/);
+  return match?.[1] ?? null;
+}
+
+function isAllowedAudioTitle(title: string, requestedTrack: string): boolean {
+  if (!title) return false;
+  if (BANNED_VIDEO_PATTERNS.some((p) => p.test(title))) return false;
+
+  const cleanReq = requestedTrack
+    .toLowerCase()
+    .replace(/\([^)]*\)|\[[^\]]*\]/g, "")
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
+    .trim();
+  const cleanCand = title
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
+    .trim();
+
+  const tokens = cleanReq.split(/\s+/).filter((t) => t.length >= 2);
+  if (tokens.length === 0) return true;
+  return tokens.filter((t) => cleanCand.includes(t)).length >= Math.ceil(tokens.length * 0.6);
+}
+
+async function fetchYtSearchApi(
+  query: string,
+  track: string,
+  studioDurationSec: number,
+  signal?: AbortSignal
+): Promise<{
+  videoIds: string[];
+  candidates: Array<{
+    videoId: string;
+    title: string;
+    channel: string;
+    durationSec: number;
+  }>;
+} | null> {
+  try {
+    const params = new URLSearchParams({ q: query, track });
+    if (studioDurationSec > 0) {
+      params.set("duration", String(studioDurationSec));
+    }
+    const res = await fetch(`/api/yt-search?${params.toString()}`, { signal });
+    const contentType = res.headers.get("content-type") || "";
+    if (!res.ok || !contentType.includes("application/json")) {
+      return null;
+    }
+
+    const data = (await res.json()) as {
+      videoId?: string;
+      title?: string;
+      channel?: string;
+      durationSec?: number;
+      videoIds?: string[];
+      candidates?: Array<{
+        videoId: string;
+        title: string;
+        channel: string;
+        durationSec: number;
+      }>;
+    };
+
+    if (Array.isArray(data.videoIds) && data.videoIds.length > 0) {
+      return {
+        videoIds: data.videoIds,
+        candidates: Array.isArray(data.candidates) ? data.candidates : [],
+      };
+    }
+
+    if (data.videoId && /^[a-zA-Z0-9_-]{11}$/.test(data.videoId)) {
+      return {
+        videoIds: [data.videoId],
+        candidates: [
+          {
+            videoId: data.videoId,
+            title: data.title || track,
+            channel: data.channel || "",
+            durationSec: data.durationSec || studioDurationSec,
+          },
+        ],
+      };
+    }
+
+    return null;
+  } catch (err) {
+    if ((err as Error).name === "AbortError") throw err;
+    return null;
+  }
+}
+
+async function fetchPipedOrInvidiousFallback(
+  query: string,
+  track: string,
+  artist: string,
+  studioDurationSec: number,
+  signal?: AbortSignal
+): Promise<{
+  videoIds: string[];
+  candidates: Array<{
+    videoId: string;
+    title: string;
+    channel: string;
+    durationSec: number;
+  }>;
+  source: string;
+} | null> {
+  const rankAndFilter = (
+    items: Array<{
+      videoId: string;
+      title: string;
+      channel: string;
+      durationSec: number;
+    }>,
+    sourceLabel: string
+  ) => {
+    const filtered = items.filter((item) => {
+      if (!isAllowedAudioTitle(item.title, track)) return false;
+      if (item.durationSec < 45) return false;
+      if (studioDurationSec > 0 && Math.abs(item.durationSec - studioDurationSec) > 4) {
+        return false;
+      }
+      return true;
+    });
+
+    const lowerArtist = artist.toLowerCase();
+    filtered.sort((a, b) => {
+      const aTopic = /\btopic\b/i.test(a.channel) ? 1 : 0;
+      const bTopic = /\btopic\b/i.test(b.channel) ? 1 : 0;
+      if (aTopic !== bTopic) return bTopic - aTopic;
+
+      const aArtist = a.channel.toLowerCase().includes(lowerArtist) ? 1 : 0;
+      const bArtist = b.channel.toLowerCase().includes(lowerArtist) ? 1 : 0;
+      if (aArtist !== bArtist) return bArtist - aArtist;
+
+      const aAudio = /\bofficial\s+audio\b/i.test(a.title) ? 1 : 0;
+      const bAudio = /\bofficial\s+audio\b/i.test(b.title) ? 1 : 0;
+      if (aAudio !== bAudio) return bAudio - aAudio;
+
+      return studioDurationSec > 0
+        ? Math.abs(a.durationSec - studioDurationSec) -
+            Math.abs(b.durationSec - studioDurationSec)
+        : 0;
+    });
+
+    const top = filtered.slice(0, 6);
+    if (top.length === 0) return null;
+    return {
+      videoIds: top.map((c) => c.videoId),
+      candidates: top,
+      source: sourceLabel,
+    };
+  };
+
+  // Rotate through Piped music_songs endpoints
+  for (const baseUrl of PIPED_INSTANCES) {
+    try {
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), 4500);
+      const onOuterAbort = () => controller.abort();
+      signal?.addEventListener("abort", onOuterAbort, { once: true });
+
+      const res = await fetch(
+        `${baseUrl}/search?q=${encodeURIComponent(query)}&filter=music_songs`,
+        { signal: controller.signal }
+      );
+      window.clearTimeout(timer);
+      signal?.removeEventListener("abort", onOuterAbort);
+
+      if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+      if (!res.ok) continue;
+
+      const data = (await res.json()) as {
+        items?: Array<{
+          url?: string;
+          title?: string;
+          uploaderName?: string;
+          duration?: number;
+          isShort?: boolean;
+        }>;
+      };
+
+      const normalized = (data.items ?? [])
+        .filter((i) => !i.isShort)
+        .map((i) => ({
+          videoId: extractIdFromUrlOrId(i.url) ?? "",
+          title: i.title ?? "",
+          channel: i.uploaderName ?? "",
+          durationSec: typeof i.duration === "number" ? i.duration : 0,
+        }))
+        .filter((i) => i.videoId.length === 11);
+
+      const matched = rankAndFilter(normalized, "piped");
+      if (matched) return matched;
+    } catch (err) {
+      if ((err as Error).name === "AbortError" && signal?.aborted) throw err;
+    }
+  }
+
+  // Rotate through CORS-enabled Invidious endpoints
+  for (const baseUrl of INVIDIOUS_INSTANCES) {
+    try {
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), 4500);
+      const onOuterAbort = () => controller.abort();
+      signal?.addEventListener("abort", onOuterAbort, { once: true });
+
+      const res = await fetch(
+        `${baseUrl}/api/v1/search?q=${encodeURIComponent(query)}&type=video`,
+        { signal: controller.signal }
+      );
+      window.clearTimeout(timer);
+      signal?.removeEventListener("abort", onOuterAbort);
+
+      if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+      if (!res.ok) continue;
+
+      const items = (await res.json()) as Array<{
+        videoId?: string;
+        title?: string;
+        author?: string;
+        lengthSeconds?: number;
+      }>;
+
+      if (!Array.isArray(items)) continue;
+      const normalized = items
+        .map((i) => ({
+          videoId: extractIdFromUrlOrId(i.videoId) ?? "",
+          title: i.title ?? "",
+          channel: i.author ?? "",
+          durationSec: typeof i.lengthSeconds === "number" ? i.lengthSeconds : 0,
+        }))
+        .filter((i) => i.videoId.length === 11);
+
+      const matched = rankAndFilter(normalized, "invidious");
+      if (matched) return matched;
+    } catch (err) {
+      if ((err as Error).name === "AbortError" && signal?.aborted) throw err;
+    }
+  }
+
+  return null;
+}
+
 export async function resolveYouTubeVideoIds(
   artist: string,
   track: string,
@@ -243,19 +518,42 @@ export async function resolveYouTubeVideoIds(
   }>;
   source: string;
 }> {
-  const params = new URLSearchParams({
-    artist,
-    track,
-    duration: String(studioDurationSec),
-  });
-  const res = await fetch(`/api/youtube-resolve?${params.toString()}`, { signal });
-  if (!res.ok) {
-    return { videoIds: [], candidates: [], source: "error" };
+  const { cleanTitle, cleanArtist } = buildCleanLyricsQuery(track, artist);
+  const officialAudioQuery = `${cleanTitle} ${cleanArtist} Official Audio`.trim();
+  const topicQuery = `${cleanTitle} ${cleanArtist} Topic`.trim();
+
+  // Step 1: Primary Cloudflare Pages Function / Server endpoint (/api/yt-search)
+  const step1Audio = await fetchYtSearchApi(
+    officialAudioQuery,
+    cleanTitle,
+    studioDurationSec,
+    signal
+  );
+  if (step1Audio && step1Audio.videoIds.length > 0) {
+    return { ...step1Audio, source: "yt-search" };
   }
-  const data = await res.json();
-  return {
-    videoIds: Array.isArray(data.videoIds) ? data.videoIds : [],
-    candidates: Array.isArray(data.candidates) ? data.candidates : [],
-    source: typeof data.source === "string" ? data.source : "unknown",
-  };
+
+  const step1Topic = await fetchYtSearchApi(
+    topicQuery,
+    cleanTitle,
+    studioDurationSec,
+    signal
+  );
+  if (step1Topic && step1Topic.videoIds.length > 0) {
+    return { ...step1Topic, source: "yt-search-topic" };
+  }
+
+  // Step 2: Rotating CORS-enabled Piped / Invidious fallback
+  const step2 = await fetchPipedOrInvidiousFallback(
+    officialAudioQuery,
+    cleanTitle,
+    cleanArtist,
+    studioDurationSec,
+    signal
+  );
+  if (step2 && step2.videoIds.length > 0) {
+    return step2;
+  }
+
+  return { videoIds: [], candidates: [], source: "none" };
 }

@@ -649,6 +649,73 @@ async function createServer() {
     });
   });
 
+  app.get("/api/yt-search", async (req, res) => {
+    const q = typeof req.query.q === "string" ? req.query.q.trim() : "";
+    const track = typeof req.query.track === "string" ? req.query.track.trim() : "";
+    const studioDurationSec =
+      typeof req.query.duration === "string" ? parseInt(req.query.duration, 10) || 0 : 0;
+
+    res.setHeader("Access-Control-Allow-Origin", "*");
+
+    if (!q) {
+      res.status(400).json({ error: "Query parameter 'q' is required." });
+      return;
+    }
+
+    try {
+      const results = await searchYouTubeStudioAudio(q);
+      const filtered = results.filter((c) => {
+        if (isBannedTitle(c.title)) return false;
+        if (track && !titleMatchesTrack(c.title, track)) return false;
+        if (studioDurationSec > 0 && Math.abs(c.durationSec - studioDurationSec) > 4) {
+          return false;
+        }
+        return true;
+      });
+
+      filtered.sort((a, b) => {
+        if (a.isTopic !== b.isTopic) return a.isTopic ? -1 : 1;
+        if (a.isOfficialAudio !== b.isOfficialAudio) return a.isOfficialAudio ? -1 : 1;
+        if (studioDurationSec > 0) {
+          return (
+            Math.abs(a.durationSec - studioDurationSec) -
+            Math.abs(b.durationSec - studioDurationSec)
+          );
+        }
+        return 0;
+      });
+
+      const top = filtered.slice(0, 6);
+      const embedChecks = await Promise.all(
+        top.map(async (c) => ((await isEmbeddableYouTubeVideo(c.videoId)) ? c : null))
+      );
+      const valid = embedChecks.filter((c): c is VideoCandidate => c !== null);
+
+      if (valid.length === 0) {
+        res.status(404).json({ error: "No matching YouTube audio found", videoIds: [], candidates: [] });
+        return;
+      }
+
+      const best = valid[0];
+      res.json({
+        videoId: best.videoId,
+        title: best.title,
+        channel: best.channel,
+        durationSec: best.durationSec,
+        thumbnail: `https://i.ytimg.com/vi/${best.videoId}/hqdefault.jpg`,
+        videoIds: valid.map((c) => c.videoId),
+        candidates: valid.map((c) => ({
+          videoId: c.videoId,
+          title: c.title,
+          channel: c.channel,
+          durationSec: c.durationSec,
+        })),
+      });
+    } catch (err) {
+      res.status(500).json({ error: "Failed to search YouTube", detail: String(err) });
+    }
+  });
+
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({

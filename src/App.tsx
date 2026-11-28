@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { LandingPage } from "./components/LandingPage";
 import { TopBar } from "./components/TopBar";
 import { SearchResultsPanel } from "./components/SearchResultsPanel";
 import { NowPlayingCard } from "./components/NowPlayingCard";
@@ -14,7 +15,6 @@ import {
 import type { LyricsState, Track, YouTubeCandidate } from "./types/music";
 
 const YOUTUBE_CONTAINER_ID = "cadence-youtube-player";
-const DEFAULT_SEARCH = "Beat It Michael Jackson";
 
 function parseYouTubeId(input: string): string | null {
   const trimmed = input.trim();
@@ -28,7 +28,8 @@ function parseYouTubeId(input: string): string | null {
 }
 
 export default function App() {
-  const [query, setQuery] = useState(DEFAULT_SEARCH);
+  const [view, setView] = useState<"landing" | "player">("landing");
+  const [query, setQuery] = useState("");
   const [searchResults, setSearchResults] = useState<Track[]>([]);
   const [isSearching, setIsSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
@@ -56,7 +57,7 @@ export default function App() {
 
   const searchAbortRef = useRef<AbortController | null>(null);
   const trackAbortRef = useRef<AbortController | null>(null);
-  const hasBootstrappedRef = useRef(false);
+  const skipNextDebounceRef = useRef(false);
 
   const activeVideoId = candidateVideoIds[candidateIndex] ?? null;
   const activeVideoMeta =
@@ -87,7 +88,7 @@ export default function App() {
   const ytPlayer = useYouTubePlayer({
     containerId: YOUTUBE_CONTAINER_ID,
     videoId: activeVideoId,
-    active: Boolean(activeVideoId),
+    active: view === "player" && Boolean(activeVideoId),
     volume,
     muted,
     onPlayStateChange: setIsPlaying,
@@ -210,16 +211,26 @@ export default function App() {
     [selectTrack]
   );
 
-  // Bootstrap initial search with real iTunes + LRCLIB + YouTube studio audio
-  useEffect(() => {
-    if (hasBootstrappedRef.current) return;
-    hasBootstrappedRef.current = true;
-    runSearch(DEFAULT_SEARCH, { openPanel: false, autoSelectFirst: true });
-  }, [runSearch]);
+  const handleLaunchPlayer = useCallback(
+    (initialSearch?: string) => {
+      setView("player");
+      const targetQuery = initialSearch?.trim() ?? "";
+      if (targetQuery) {
+        skipNextDebounceRef.current = true;
+        setQuery(targetQuery);
+        runSearch(targetQuery, { openPanel: false, autoSelectFirst: true });
+      }
+    },
+    [runSearch]
+  );
 
-  // Debounced live search when user edits query
+  // Debounced live search when user edits query inside player view
   useEffect(() => {
-    if (!hasBootstrappedRef.current) return;
+    if (view !== "player") return;
+    if (skipNextDebounceRef.current) {
+      skipNextDebounceRef.current = false;
+      return;
+    }
     const trimmed = query.trim();
     if (!trimmed) {
       setSearchResults([]);
@@ -231,7 +242,7 @@ export default function App() {
     }, 350);
 
     return () => window.clearTimeout(timer);
-  }, [query, isResultsOpen, runSearch]);
+  }, [view, query, isResultsOpen, runSearch]);
 
   // Poll YouTube player every 100ms for currentTime, duration, and playing state synchronization
   useEffect(() => {
@@ -378,6 +389,10 @@ export default function App() {
     setCandidateIndex((prev) => (prev + 1) % candidateVideoIds.length);
   }, [candidateVideoIds.length]);
 
+  if (view === "landing") {
+    return <LandingPage onLaunchPlayer={handleLaunchPlayer} />;
+  }
+
   return (
     <div className="relative min-h-screen flex flex-col bg-[#060608] text-white overflow-x-hidden">
       {/* Full-Screen Blurred Ambient Album Cover Background */}
@@ -418,6 +433,11 @@ export default function App() {
           if (searchResults.length > 0 || query.trim()) {
             setIsResultsOpen(true);
           }
+        }}
+        onGoHome={() => {
+          ytPlayer.pause();
+          setIsPlaying(false);
+          setView("landing");
         }}
       />
 

@@ -10,6 +10,7 @@ interface TopBarProps {
   isResultsOpen: boolean;
   onToggleResults: () => void;
   onFocusSearch: () => void;
+  onGoHome?: () => void;
 }
 
 export function TopBar({
@@ -22,6 +23,7 @@ export function TopBar({
   isResultsOpen,
   onToggleResults,
   onFocusSearch,
+  onGoHome,
 }: TopBarProps) {
   const handleFormSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -33,7 +35,10 @@ export function TopBar({
       {/* Zone 1: Brand Wordmark */}
       <a
         href="/"
-        onClick={(e) => e.preventDefault()}
+        onClick={(e) => {
+          e.preventDefault();
+          onGoHome?.();
+        }}
         className="font-display text-xl font-bold tracking-tight text-white whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 rounded-sm"
       >
         Cadence

@@ -1,0 +1,8 @@
+{
+  "name": "Cadence — Live Synced Lyrics Player",
+  "description": "A dark-mode Spotify-style live synced-lyrics music player with iTunes search, full-track YouTube playback, local audio support, and LRCLIB real-time lyrics.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

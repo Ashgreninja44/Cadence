@@ -8,7 +8,8 @@ import { PlayerControlsBar } from "./components/PlayerControlsBar";
 import { useYouTubePlayer } from "./hooks/useYouTubePlayer";
 import {
   fetchAlbumCopyright,
-  fetchLyricsWaterfall,
+  fetchFallbackLyrics,
+  fetchLrclibLyrics,
   resolveYouTubeVideoIds,
   searchItunesTracks,
 } from "./services/musicApi";
@@ -96,19 +97,19 @@ export default function App() {
     onError: handleYouTubeError,
   });
 
-  const selectTrack = useCallback((track: Track) => {
+  const selectTrack = useCallback(async (track: Track) => {
     trackAbortRef.current?.abort();
     const controller = new AbortController();
     trackAbortRef.current = controller;
 
-    const studioDurationSec = Math.round(track.durationMs / 1000);
+    const metadataDurationSec = Math.round(track.durationMs / 1000);
 
     setActiveTrack(track);
     setAlbumCopyright(track.copyright);
     setIsResultsOpen(false);
     setIsPlaying(false);
     setCurrentTime(0);
-    setDuration(studioDurationSec > 0 ? studioDurationSec : 0);
+    setDuration(metadataDurationSec > 0 ? metadataDurationSec : 0);
     setVideoError(null);
     setCandidateVideoIds([]);
     setCandidateMetas([]);
@@ -125,29 +126,59 @@ export default function App() {
       });
     }
 
-    // Run 4-source lyrics waterfall (LRCLIB -> JioSaavn -> Lyrics.ovh -> Gemini AI) and strict studio-audio YouTube lookup
-    fetchLyricsWaterfall(
-      track.artist,
-      track.title,
-      studioDurationSec,
-      undefined,
-      controller.signal
-    )
-      .then((result) => {
-        if (!controller.signal.aborted) {
-          setLyrics(result);
+    // 1. Fetch LRCLIB first so its authoritative duration locks YouTube audio matching
+    let officialDurationSec = metadataDurationSec;
+    let lrcMatched = false;
+
+    try {
+      const lrcResult = await fetchLrclibLyrics(
+        track.artist,
+        track.title,
+        metadataDurationSec,
+        undefined,
+        controller.signal
+      );
+      if (controller.signal.aborted) return;
+
+      if (lrcResult.status === "synced" || lrcResult.status === "unsynced") {
+        lrcMatched = true;
+        setLyrics(lrcResult);
+        if (
+          typeof lrcResult.matchedDuration === "number" &&
+          lrcResult.matchedDuration > 0
+        ) {
+          officialDurationSec = Math.round(lrcResult.matchedDuration);
+          setDuration((prev) => (prev > 0 ? prev : officialDurationSec));
         }
-      })
-      .catch((err) => {
-        if ((err as Error).name !== "AbortError" && !controller.signal.aborted) {
-          setLyrics({ status: "error", syncedLines: [], plainLines: [] });
-        }
-      });
+      }
+    } catch (err) {
+      if ((err as Error).name === "AbortError" || controller.signal.aborted) return;
+    }
+
+    // 2. Run fallback lyrics (JioSaavn -> Lyrics.ovh -> Gemini AI) if needed, alongside YouTube Art Track lookup
+    if (!lrcMatched) {
+      fetchFallbackLyrics(
+        track.artist,
+        track.title,
+        undefined,
+        controller.signal
+      )
+        .then((result) => {
+          if (!controller.signal.aborted) {
+            setLyrics(result);
+          }
+        })
+        .catch((err) => {
+          if ((err as Error).name !== "AbortError" && !controller.signal.aborted) {
+            setLyrics({ status: "error", syncedLines: [], plainLines: [] });
+          }
+        });
+    }
 
     resolveYouTubeVideoIds(
       track.artist,
       track.title,
-      studioDurationSec,
+      officialDurationSec,
       controller.signal
     )
       .then(({ videoIds, candidates }) => {
@@ -159,7 +190,7 @@ export default function App() {
           setCandidateIndex(0);
         } else {
           setVideoError(
-            "No exact studio-duration YouTube audio upload matched (±4s). Paste a YouTube URL or ID below."
+            "No exact studio-duration YouTube audio upload matched (±5s). Paste a YouTube URL or ID below."
           );
         }
       })

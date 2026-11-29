@@ -5,18 +5,19 @@ const CORS_HEADERS = {
 };
 
 const BANNED_TITLE_PATTERNS = [
-  /\bofficial\s+video\b/i,
-  /\bofficial\s+music\s+video\b/i,
+  /\bofficial\s+(?:4k\s+|hd\s+)?(?:music\s+)?video\b/i,
   /\bmusic\s+video\b/i,
   /\bm\.?v\.?\b/i,
   /\bshort\s+film\b/i,
+  /\bslowed\b/i,
+  /\breverb\b/i,
+  /\bsped\s+up\b/i,
+  /\b8d\b/i,
   /\blive\b/i,
   /\bcover\b/i,
   /\bremix\b/i,
-  /\bslowed\b/i,
   /\binstrumental\b/i,
   /\bkaraoke\b/i,
-  /\bsped\s+up\b/i,
   /\bnightcore\b/i,
   /#shorts\b/i,
 ];
@@ -41,6 +42,31 @@ function readRunsText(field) {
   return "";
 }
 
+function readSnippetText(vr) {
+  const parts = [];
+  if (Array.isArray(vr.detailedMetadataSnippets)) {
+    for (const s of vr.detailedMetadataSnippets) {
+      const text = readRunsText(s?.snippetText);
+      if (text) parts.push(text);
+    }
+  }
+  const desc = readRunsText(vr.descriptionSnippet);
+  if (desc) parts.push(desc);
+  return parts.join(" ").trim();
+}
+
+function hasVerifiedArtistBadge(vr) {
+  if (!Array.isArray(vr.ownerBadges)) return false;
+  return vr.ownerBadges.some((b) => {
+    const style = b?.metadataBadgeRenderer?.style || "";
+    const tooltip = b?.metadataBadgeRenderer?.tooltip || "";
+    return (
+      /VERIFIED_ARTIST|OFFICIAL_ARTIST/i.test(style) ||
+      /Official Artist Channel/i.test(tooltip)
+    );
+  });
+}
+
 function parseDurationTextToSeconds(text) {
   if (!text || typeof text !== "string") return 0;
   const parts = text
@@ -53,8 +79,13 @@ function parseDurationTextToSeconds(text) {
   return 0;
 }
 
-function isBannedTitle(title) {
-  return BANNED_TITLE_PATTERNS.some((pattern) => pattern.test(title));
+function hasDisallowedKeyword(candidateTitle, requestedTrack) {
+  return BANNED_TITLE_PATTERNS.some((pattern) => {
+    if (!pattern.test(candidateTitle)) return false;
+    // Allow keyword if the requested studio track title itself contains it (e.g. a Live album track or Remix)
+    if (requestedTrack && pattern.test(requestedTrack)) return false;
+    return true;
+  });
 }
 
 function titleMatchesTrack(candidateTitle, requestedTrack) {
@@ -74,6 +105,78 @@ function titleMatchesTrack(candidateTitle, requestedTrack) {
 
   const matched = tokens.filter((token) => cleanCandidate.includes(token));
   return matched.length >= Math.ceil(tokens.length * 0.6);
+}
+
+function matchesRequestedArtist(candidate, requestedArtist) {
+  if (!requestedArtist) return false;
+  const cleanArtist = requestedArtist
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
+    .trim();
+  if (!cleanArtist) return false;
+
+  const haystack = `${candidate.channel} ${candidate.snippet} ${candidate.title}`
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, " ");
+
+  if (haystack.includes(cleanArtist)) return true;
+
+  const tokens = cleanArtist.split(/\s+/).filter((t) => t.length >= 2);
+  if (tokens.length === 0) return false;
+  const matched = tokens.filter((t) => haystack.includes(t));
+  return matched.length >= Math.ceil(tokens.length * 0.7);
+}
+
+function scoreCandidate(candidate, requestedTrack, requestedArtist, studioDurationSec) {
+  let score = 0;
+
+  // 1. Duration-match scoring (crucial for LRCLIB sync)
+  if (studioDurationSec > 0) {
+    const diff = Math.abs(candidate.durationSec - studioDurationSec);
+    if (diff <= 2) {
+      score += 140;
+    } else if (diff <= 5) {
+      score += 115 - diff * 5;
+    } else if (diff <= 15) {
+      score += 35 - (diff - 5) * 3;
+    } else {
+      // Heavily penalize videos >15s shorter or longer (e.g. 13:42 short film vs 5:57 audio)
+      score -= 400 + Math.min(300, diff);
+    }
+  }
+
+  // 2. Channel authority & Art Track boost
+  if (candidate.hasProvidedToYouTube) score += 150;
+  if (candidate.isTopic) score += 130;
+  if (candidate.isVerifiedArtist) score += 90;
+  if (candidate.isOfficialAudio) score += 55;
+
+  if (requestedArtist) {
+    if (matchesRequestedArtist(candidate, requestedArtist)) {
+      score += 85;
+    } else if (candidate.isTopic || candidate.hasProvidedToYouTube) {
+      // e.g. "Release - Topic" for an unrelated artist sharing the same song title
+      score -= 130;
+    }
+  }
+
+  // Prefer Art Tracks / official studio audio over fan lyric re-uploads
+  const isFanLyricsUpload =
+    /\blyric(?:s)?\s+video\b|\bwith\s+lyrics\b|\[lyrics\]|\(lyrics\)/i.test(
+      candidate.title
+    ) &&
+    !candidate.hasProvidedToYouTube &&
+    !candidate.isTopic &&
+    !candidate.isVerifiedArtist;
+  if (isFanLyricsUpload) {
+    score -= 50;
+  }
+
+  if (hasDisallowedKeyword(candidate.title, requestedTrack)) {
+    score -= 500;
+  }
+
+  return score;
 }
 
 function collectVideoRenderers(node, out) {
@@ -123,6 +226,7 @@ export async function onRequestGet(context) {
   const url = new URL(context.request.url);
   const q = (url.searchParams.get("q") || "").trim();
   const track = (url.searchParams.get("track") || "").trim();
+  const artist = (url.searchParams.get("artist") || "").trim();
   const studioDurationSec = parseInt(url.searchParams.get("duration") || "0", 10) || 0;
 
   if (!q) {
@@ -168,6 +272,7 @@ export async function onRequestGet(context) {
       const title = readRunsText(vr.title);
       const channel =
         readRunsText(vr.ownerText) || readRunsText(vr.longBylineText);
+      const snippet = readSnippetText(vr);
       const durationSec = parseDurationTextToSeconds(readRunsText(vr.lengthText));
 
       // Filter out livestreams (0s) and ultra-short clips
@@ -180,42 +285,72 @@ export async function onRequestGet(context) {
           ? thumbs[thumbs.length - 1].url
           : `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
 
+      const hasProvidedToYouTube =
+        /provided\s+to\s+youtube/i.test(snippet) ||
+        /auto-generated\s+by\s+youtube/i.test(snippet);
+
       parsed.push({
         videoId,
         title,
         channel,
+        snippet,
         durationSec,
         thumbnail,
+        hasProvidedToYouTube,
         isTopic: /\btopic\b/i.test(channel) || /\bauto-generated\b/i.test(title),
-        isOfficialAudio: /\bofficial\s+audio\b/i.test(title),
+        isVerifiedArtist: hasVerifiedArtistBadge(vr),
+        isOfficialAudio: /\bofficial\s+audio\b|\baudio\s+only\b/i.test(title),
       });
     }
 
-    // Apply studio-audio exclusions & optional ±4s studio duration filter
-    const nonBanned = parsed.filter(
-      (c) => !isBannedTitle(c.title) && titleMatchesTrack(c.title, track)
+    // Track title match gate
+    const titleMatched = parsed.filter((c) => titleMatchesTrack(c.title, track));
+
+    // Avoid MV / short film / slowed / reverb / sped up / 8d / live unless no studio audio match exists
+    const cleanStudioPool = titleMatched.filter(
+      (c) => !hasDisallowedKeyword(c.title, track)
     );
 
-    const durationFiltered =
-      studioDurationSec > 0
-        ? nonBanned.filter((c) => Math.abs(c.durationSec - studioDurationSec) <= 4)
-        : nonBanned;
+    let pool = cleanStudioPool;
+    if (studioDurationSec > 0) {
+      const within5s = cleanStudioPool.filter(
+        (c) => Math.abs(c.durationSec - studioDurationSec) <= 5
+      );
+      const within15s = cleanStudioPool.filter(
+        (c) => Math.abs(c.durationSec - studioDurationSec) <= 15
+      );
 
-    const pool = durationFiltered;
-
-    pool.sort((a, b) => {
-      if (a.isTopic !== b.isTopic) return a.isTopic ? -1 : 1;
-      if (a.isOfficialAudio !== b.isOfficialAudio) return a.isOfficialAudio ? -1 : 1;
-      if (studioDurationSec > 0) {
-        return (
-          Math.abs(a.durationSec - studioDurationSec) -
-          Math.abs(b.durationSec - studioDurationSec)
+      if (within5s.length > 0) {
+        pool = within5s;
+      } else if (within15s.length > 0) {
+        pool = within15s;
+      } else if (cleanStudioPool.length === 0) {
+        // Last resort only if zero clean studio matches exist, still rejecting >15s mismatches
+        pool = titleMatched.filter(
+          (c) => Math.abs(c.durationSec - studioDurationSec) <= 15
         );
       }
-      return 0;
-    });
+    } else if (pool.length === 0) {
+      pool = titleMatched;
+    }
 
-    const top = pool.slice(0, 6);
+    const scored = pool
+      .map((c) => ({
+        candidate: c,
+        score: scoreCandidate(c, track, artist, studioDurationSec),
+      }))
+      .sort((a, b) => {
+        if (b.score !== a.score) return b.score - a.score;
+        if (studioDurationSec > 0) {
+          return (
+            Math.abs(a.candidate.durationSec - studioDurationSec) -
+            Math.abs(b.candidate.durationSec - studioDurationSec)
+          );
+        }
+        return 0;
+      });
+
+    const top = scored.slice(0, 6).map((s) => s.candidate);
     if (top.length === 0) {
       return jsonResponse({ error: "No matching YouTube audio found" }, 404);
     }

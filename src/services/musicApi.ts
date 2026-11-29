@@ -119,14 +119,14 @@ function pickBestLrclibSynced(
   return sorted[0];
 }
 
-export async function fetchLyricsWaterfall(
+export async function fetchLrclibLyrics(
   artist: string,
   track: string,
   studioDurationSec: number,
   youtubeTitle?: string,
   signal?: AbortSignal
 ): Promise<LyricsState> {
-  const { cleanTitle, cleanArtist, cleanQuery } = buildCleanLyricsQuery(
+  const { cleanTitle, cleanQuery } = buildCleanLyricsQuery(
     track,
     artist,
     youtubeTitle
@@ -183,6 +183,26 @@ export async function fetchLyricsWaterfall(
     }
   }
 
+  return {
+    status: "not-found",
+    source: "None",
+    syncedLines: [],
+    plainLines: [],
+  };
+}
+
+export async function fetchFallbackLyrics(
+  artist: string,
+  track: string,
+  youtubeTitle?: string,
+  signal?: AbortSignal
+): Promise<LyricsState> {
+  const { cleanTitle, cleanArtist } = buildCleanLyricsQuery(
+    track,
+    artist,
+    youtubeTitle
+  );
+
   // Sources 2 -> 3 -> 4 via server waterfall (JioSaavn -> Lyrics.ovh -> Gemini AI)
   try {
     const params = new URLSearchParams({
@@ -228,19 +248,40 @@ export async function fetchLyricsWaterfall(
   };
 }
 
+export async function fetchLyricsWaterfall(
+  artist: string,
+  track: string,
+  studioDurationSec: number,
+  youtubeTitle?: string,
+  signal?: AbortSignal
+): Promise<LyricsState> {
+  const lrcResult = await fetchLrclibLyrics(
+    artist,
+    track,
+    studioDurationSec,
+    youtubeTitle,
+    signal
+  );
+  if (lrcResult.status === "synced" || lrcResult.status === "unsynced") {
+    return lrcResult;
+  }
+  return fetchFallbackLyrics(artist, track, youtubeTitle, signal);
+}
+
 const BANNED_VIDEO_PATTERNS: RegExp[] = [
-  /\bofficial\s+video\b/i,
-  /\bofficial\s+music\s+video\b/i,
+  /\bofficial\s+(?:4k\s+|hd\s+)?(?:music\s+)?video\b/i,
   /\bmusic\s+video\b/i,
   /\bm\.?v\.?\b/i,
   /\bshort\s+film\b/i,
+  /\bslowed\b/i,
+  /\breverb\b/i,
+  /\bsped\s+up\b/i,
+  /\b8d\b/i,
   /\blive\b/i,
   /\bcover\b/i,
   /\bremix\b/i,
-  /\bslowed\b/i,
   /\binstrumental\b/i,
   /\bkaraoke\b/i,
-  /\bsped\s+up\b/i,
   /\bnightcore\b/i,
   /#shorts\b/i,
 ];
@@ -264,10 +305,16 @@ function extractIdFromUrlOrId(value?: string): string | null {
   return match?.[1] ?? null;
 }
 
-function isAllowedAudioTitle(title: string, requestedTrack: string): boolean {
-  if (!title) return false;
-  if (BANNED_VIDEO_PATTERNS.some((p) => p.test(title))) return false;
+function hasDisallowedVideoKeyword(title: string, requestedTrack: string): boolean {
+  return BANNED_VIDEO_PATTERNS.some((p) => {
+    if (!p.test(title)) return false;
+    if (requestedTrack && p.test(requestedTrack)) return false;
+    return true;
+  });
+}
 
+function matchesTrackTitle(title: string, requestedTrack: string): boolean {
+  if (!title) return false;
   const cleanReq = requestedTrack
     .toLowerCase()
     .replace(/\([^)]*\)|\[[^\]]*\]/g, "")
@@ -283,12 +330,85 @@ function isAllowedAudioTitle(title: string, requestedTrack: string): boolean {
   return tokens.filter((t) => cleanCand.includes(t)).length >= Math.ceil(tokens.length * 0.6);
 }
 
+interface RawAudioCandidate {
+  videoId: string;
+  title: string;
+  channel: string;
+  description?: string;
+  verified?: boolean;
+  durationSec: number;
+}
+
+function scoreClientCandidate(
+  item: RawAudioCandidate,
+  track: string,
+  artist: string,
+  studioDurationSec: number
+): number {
+  let score = 0;
+
+  if (studioDurationSec > 0) {
+    const diff = Math.abs(item.durationSec - studioDurationSec);
+    if (diff <= 2) {
+      score += 140;
+    } else if (diff <= 5) {
+      score += 115 - diff * 5;
+    } else if (diff <= 15) {
+      score += 35 - (diff - 5) * 3;
+    } else {
+      score -= 400 + Math.min(300, diff);
+    }
+  }
+
+  const desc = item.description ?? "";
+  const hasProvided =
+    /provided\s+to\s+youtube/i.test(desc) ||
+    /auto-generated\s+by\s+youtube/i.test(desc);
+  const isTopic = /\btopic\b/i.test(item.channel) || /\bauto-generated\b/i.test(item.title);
+  const isOfficialAudio = /\bofficial\s+audio\b|\baudio\s+only\b/i.test(item.title);
+
+  if (hasProvided) score += 150;
+  if (isTopic) score += 130;
+  if (item.verified) score += 90;
+  if (isOfficialAudio) score += 55;
+
+  const cleanArtist = artist
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
+    .trim();
+  if (cleanArtist) {
+    const haystack = `${item.channel} ${desc} ${item.title}`
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}\s]/gu, " ");
+    if (haystack.includes(cleanArtist)) {
+      score += 85;
+    } else if (isTopic || hasProvided) {
+      score -= 130;
+    }
+  }
+
+  const isFanLyrics =
+    /\blyric(?:s)?\s+video\b|\bwith\s+lyrics\b|\[lyrics\]|\(lyrics\)/i.test(item.title) &&
+    !hasProvided &&
+    !isTopic &&
+    !item.verified;
+  if (isFanLyrics) score -= 50;
+
+  if (hasDisallowedVideoKeyword(item.title, track)) {
+    score -= 500;
+  }
+
+  return score;
+}
+
 async function fetchYtSearchApi(
   query: string,
   track: string,
+  artist: string,
   studioDurationSec: number,
   signal?: AbortSignal
 ): Promise<{
+  available: boolean;
   videoIds: string[];
   candidates: Array<{
     videoId: string;
@@ -296,16 +416,19 @@ async function fetchYtSearchApi(
     channel: string;
     durationSec: number;
   }>;
-} | null> {
+}> {
   try {
-    const params = new URLSearchParams({ q: query, track });
+    const params = new URLSearchParams({ q: query, track, artist });
     if (studioDurationSec > 0) {
       params.set("duration", String(studioDurationSec));
     }
     const res = await fetch(`/api/yt-search?${params.toString()}`, { signal });
     const contentType = res.headers.get("content-type") || "";
-    if (!res.ok || !contentType.includes("application/json")) {
-      return null;
+    if (!contentType.includes("application/json")) {
+      return { available: false, videoIds: [], candidates: [] };
+    }
+    if (!res.ok) {
+      return { available: true, videoIds: [], candidates: [] };
     }
 
     const data = (await res.json()) as {
@@ -324,6 +447,7 @@ async function fetchYtSearchApi(
 
     if (Array.isArray(data.videoIds) && data.videoIds.length > 0) {
       return {
+        available: true,
         videoIds: data.videoIds,
         candidates: Array.isArray(data.candidates) ? data.candidates : [],
       };
@@ -331,6 +455,7 @@ async function fetchYtSearchApi(
 
     if (data.videoId && /^[a-zA-Z0-9_-]{11}$/.test(data.videoId)) {
       return {
+        available: true,
         videoIds: [data.videoId],
         candidates: [
           {
@@ -343,15 +468,15 @@ async function fetchYtSearchApi(
       };
     }
 
-    return null;
+    return { available: true, videoIds: [], candidates: [] };
   } catch (err) {
     if ((err as Error).name === "AbortError") throw err;
-    return null;
+    return { available: false, videoIds: [], candidates: [] };
   }
 }
 
 async function fetchPipedOrInvidiousFallback(
-  query: string,
+  queries: string[],
   track: string,
   artist: string,
   studioDurationSec: number,
@@ -366,45 +491,55 @@ async function fetchPipedOrInvidiousFallback(
   }>;
   source: string;
 } | null> {
-  const rankAndFilter = (
-    items: Array<{
-      videoId: string;
-      title: string;
-      channel: string;
-      durationSec: number;
-    }>,
-    sourceLabel: string
-  ) => {
-    const filtered = items.filter((item) => {
-      if (!isAllowedAudioTitle(item.title, track)) return false;
-      if (item.durationSec < 45) return false;
-      if (studioDurationSec > 0 && Math.abs(item.durationSec - studioDurationSec) > 4) {
-        return false;
+  const rankAndFilter = (items: RawAudioCandidate[], sourceLabel: string) => {
+    const titleMatched = items.filter(
+      (item) => item.durationSec >= 45 && matchesTrackTitle(item.title, track)
+    );
+    const cleanPool = titleMatched.filter(
+      (item) => !hasDisallowedVideoKeyword(item.title, track)
+    );
+
+    let pool = cleanPool;
+    if (studioDurationSec > 0) {
+      const within5s = cleanPool.filter(
+        (item) => Math.abs(item.durationSec - studioDurationSec) <= 5
+      );
+      const within15s = cleanPool.filter(
+        (item) => Math.abs(item.durationSec - studioDurationSec) <= 15
+      );
+      if (within5s.length > 0) {
+        pool = within5s;
+      } else if (within15s.length > 0) {
+        pool = within15s;
+      } else if (cleanPool.length === 0) {
+        pool = titleMatched.filter(
+          (item) => Math.abs(item.durationSec - studioDurationSec) <= 15
+        );
       }
-      return true;
-    });
+    } else if (pool.length === 0) {
+      pool = titleMatched;
+    }
 
-    const lowerArtist = artist.toLowerCase();
-    filtered.sort((a, b) => {
-      const aTopic = /\btopic\b/i.test(a.channel) ? 1 : 0;
-      const bTopic = /\btopic\b/i.test(b.channel) ? 1 : 0;
-      if (aTopic !== bTopic) return bTopic - aTopic;
+    const scored = pool
+      .map((item) => ({
+        item,
+        score: scoreClientCandidate(item, track, artist, studioDurationSec),
+      }))
+      .sort((a, b) => {
+        if (b.score !== a.score) return b.score - a.score;
+        return studioDurationSec > 0
+          ? Math.abs(a.item.durationSec - studioDurationSec) -
+              Math.abs(b.item.durationSec - studioDurationSec)
+          : 0;
+      });
 
-      const aArtist = a.channel.toLowerCase().includes(lowerArtist) ? 1 : 0;
-      const bArtist = b.channel.toLowerCase().includes(lowerArtist) ? 1 : 0;
-      if (aArtist !== bArtist) return bArtist - aArtist;
+    const top = scored.slice(0, 6).map(({ item }) => ({
+      videoId: item.videoId,
+      title: item.title,
+      channel: item.channel,
+      durationSec: item.durationSec,
+    }));
 
-      const aAudio = /\bofficial\s+audio\b/i.test(a.title) ? 1 : 0;
-      const bAudio = /\bofficial\s+audio\b/i.test(b.title) ? 1 : 0;
-      if (aAudio !== bAudio) return bAudio - aAudio;
-
-      return studioDurationSec > 0
-        ? Math.abs(a.durationSec - studioDurationSec) -
-            Math.abs(b.durationSec - studioDurationSec)
-        : 0;
-    });
-
-    const top = filtered.slice(0, 6);
     if (top.length === 0) return null;
     return {
       videoIds: top.map((c) => c.videoId),
@@ -413,90 +548,100 @@ async function fetchPipedOrInvidiousFallback(
     };
   };
 
-  // Rotate through Piped music_songs endpoints
-  for (const baseUrl of PIPED_INSTANCES) {
-    try {
-      const controller = new AbortController();
-      const timer = window.setTimeout(() => controller.abort(), 4500);
-      const onOuterAbort = () => controller.abort();
-      signal?.addEventListener("abort", onOuterAbort, { once: true });
+  for (const query of queries) {
+    // Rotate through Piped music_songs endpoints
+    for (const baseUrl of PIPED_INSTANCES) {
+      try {
+        const controller = new AbortController();
+        const timer = window.setTimeout(() => controller.abort(), 4500);
+        const onOuterAbort = () => controller.abort();
+        signal?.addEventListener("abort", onOuterAbort, { once: true });
 
-      const res = await fetch(
-        `${baseUrl}/search?q=${encodeURIComponent(query)}&filter=music_songs`,
-        { signal: controller.signal }
-      );
-      window.clearTimeout(timer);
-      signal?.removeEventListener("abort", onOuterAbort);
+        const res = await fetch(
+          `${baseUrl}/search?q=${encodeURIComponent(query)}&filter=music_songs`,
+          { signal: controller.signal }
+        );
+        window.clearTimeout(timer);
+        signal?.removeEventListener("abort", onOuterAbort);
 
-      if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
-      if (!res.ok) continue;
+        if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+        if (!res.ok) continue;
 
-      const data = (await res.json()) as {
-        items?: Array<{
-          url?: string;
-          title?: string;
-          uploaderName?: string;
-          duration?: number;
-          isShort?: boolean;
-        }>;
-      };
+        const data = (await res.json()) as {
+          items?: Array<{
+            url?: string;
+            title?: string;
+            uploaderName?: string;
+            uploaderVerified?: boolean;
+            shortDescription?: string;
+            duration?: number;
+            isShort?: boolean;
+          }>;
+        };
 
-      const normalized = (data.items ?? [])
-        .filter((i) => !i.isShort)
-        .map((i) => ({
-          videoId: extractIdFromUrlOrId(i.url) ?? "",
-          title: i.title ?? "",
-          channel: i.uploaderName ?? "",
-          durationSec: typeof i.duration === "number" ? i.duration : 0,
-        }))
-        .filter((i) => i.videoId.length === 11);
+        const normalized: RawAudioCandidate[] = (data.items ?? [])
+          .filter((i) => !i.isShort)
+          .map((i) => ({
+            videoId: extractIdFromUrlOrId(i.url) ?? "",
+            title: i.title ?? "",
+            channel: i.uploaderName ?? "",
+            description: i.shortDescription ?? "",
+            verified: Boolean(i.uploaderVerified),
+            durationSec: typeof i.duration === "number" ? i.duration : 0,
+          }))
+          .filter((i) => i.videoId.length === 11);
 
-      const matched = rankAndFilter(normalized, "piped");
-      if (matched) return matched;
-    } catch (err) {
-      if ((err as Error).name === "AbortError" && signal?.aborted) throw err;
+        const matched = rankAndFilter(normalized, "piped");
+        if (matched) return matched;
+      } catch (err) {
+        if ((err as Error).name === "AbortError" && signal?.aborted) throw err;
+      }
     }
-  }
 
-  // Rotate through CORS-enabled Invidious endpoints
-  for (const baseUrl of INVIDIOUS_INSTANCES) {
-    try {
-      const controller = new AbortController();
-      const timer = window.setTimeout(() => controller.abort(), 4500);
-      const onOuterAbort = () => controller.abort();
-      signal?.addEventListener("abort", onOuterAbort, { once: true });
+    // Rotate through CORS-enabled Invidious endpoints
+    for (const baseUrl of INVIDIOUS_INSTANCES) {
+      try {
+        const controller = new AbortController();
+        const timer = window.setTimeout(() => controller.abort(), 4500);
+        const onOuterAbort = () => controller.abort();
+        signal?.addEventListener("abort", onOuterAbort, { once: true });
 
-      const res = await fetch(
-        `${baseUrl}/api/v1/search?q=${encodeURIComponent(query)}&type=video`,
-        { signal: controller.signal }
-      );
-      window.clearTimeout(timer);
-      signal?.removeEventListener("abort", onOuterAbort);
+        const res = await fetch(
+          `${baseUrl}/api/v1/search?q=${encodeURIComponent(query)}&type=video`,
+          { signal: controller.signal }
+        );
+        window.clearTimeout(timer);
+        signal?.removeEventListener("abort", onOuterAbort);
 
-      if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
-      if (!res.ok) continue;
+        if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+        if (!res.ok) continue;
 
-      const items = (await res.json()) as Array<{
-        videoId?: string;
-        title?: string;
-        author?: string;
-        lengthSeconds?: number;
-      }>;
+        const items = (await res.json()) as Array<{
+          videoId?: string;
+          title?: string;
+          author?: string;
+          authorVerified?: boolean;
+          description?: string;
+          lengthSeconds?: number;
+        }>;
 
-      if (!Array.isArray(items)) continue;
-      const normalized = items
-        .map((i) => ({
-          videoId: extractIdFromUrlOrId(i.videoId) ?? "",
-          title: i.title ?? "",
-          channel: i.author ?? "",
-          durationSec: typeof i.lengthSeconds === "number" ? i.lengthSeconds : 0,
-        }))
-        .filter((i) => i.videoId.length === 11);
+        if (!Array.isArray(items)) continue;
+        const normalized: RawAudioCandidate[] = items
+          .map((i) => ({
+            videoId: extractIdFromUrlOrId(i.videoId) ?? "",
+            title: i.title ?? "",
+            channel: i.author ?? "",
+            description: i.description ?? "",
+            verified: Boolean(i.authorVerified),
+            durationSec: typeof i.lengthSeconds === "number" ? i.lengthSeconds : 0,
+          }))
+          .filter((i) => i.videoId.length === 11);
 
-      const matched = rankAndFilter(normalized, "invidious");
-      if (matched) return matched;
-    } catch (err) {
-      if ((err as Error).name === "AbortError" && signal?.aborted) throw err;
+        const matched = rankAndFilter(normalized, "invidious");
+        if (matched) return matched;
+      } catch (err) {
+        if ((err as Error).name === "AbortError" && signal?.aborted) throw err;
+      }
     }
   }
 
@@ -519,33 +664,67 @@ export async function resolveYouTubeVideoIds(
   source: string;
 }> {
   const { cleanTitle, cleanArtist } = buildCleanLyricsQuery(track, artist);
-  const officialAudioQuery = `${cleanTitle} ${cleanArtist} Official Audio`.trim();
-  const topicQuery = `${cleanTitle} ${cleanArtist} Topic`.trim();
+  const providedQuery = cleanArtist
+    ? `"${cleanTitle}" "${cleanArtist}" "Provided to YouTube"`
+    : `"${cleanTitle}" "Provided to YouTube"`;
+  const topicQuery = cleanArtist
+    ? `"${cleanTitle}" "${cleanArtist} - Topic"`
+    : `"${cleanTitle}" - Topic`;
+  const officialAudioQuery = cleanArtist
+    ? `"${cleanTitle}" "${cleanArtist}" official audio`
+    : `"${cleanTitle}" official audio`;
 
   // Step 1: Primary Cloudflare Pages Function / Server endpoint (/api/yt-search)
-  const step1Audio = await fetchYtSearchApi(
-    officialAudioQuery,
+  const step1Provided = await fetchYtSearchApi(
+    providedQuery,
     cleanTitle,
+    cleanArtist,
     studioDurationSec,
     signal
   );
-  if (step1Audio && step1Audio.videoIds.length > 0) {
-    return { ...step1Audio, source: "yt-search" };
+  if (step1Provided.videoIds.length > 0) {
+    return {
+      videoIds: step1Provided.videoIds,
+      candidates: step1Provided.candidates,
+      source: "yt-search-provided",
+    };
   }
 
-  const step1Topic = await fetchYtSearchApi(
-    topicQuery,
-    cleanTitle,
-    studioDurationSec,
-    signal
-  );
-  if (step1Topic && step1Topic.videoIds.length > 0) {
-    return { ...step1Topic, source: "yt-search-topic" };
+  if (step1Provided.available) {
+    const step1Topic = await fetchYtSearchApi(
+      topicQuery,
+      cleanTitle,
+      cleanArtist,
+      studioDurationSec,
+      signal
+    );
+    if (step1Topic.videoIds.length > 0) {
+      return {
+        videoIds: step1Topic.videoIds,
+        candidates: step1Topic.candidates,
+        source: "yt-search-topic",
+      };
+    }
+
+    const step1Audio = await fetchYtSearchApi(
+      officialAudioQuery,
+      cleanTitle,
+      cleanArtist,
+      studioDurationSec,
+      signal
+    );
+    if (step1Audio.videoIds.length > 0) {
+      return {
+        videoIds: step1Audio.videoIds,
+        candidates: step1Audio.candidates,
+        source: "yt-search-official-audio",
+      };
+    }
   }
 
   // Step 2: Rotating CORS-enabled Piped / Invidious fallback
   const step2 = await fetchPipedOrInvidiousFallback(
-    officialAudioQuery,
+    [providedQuery, topicQuery, officialAudioQuery],
     cleanTitle,
     cleanArtist,
     studioDurationSec,

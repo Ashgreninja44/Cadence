@@ -68,12 +68,25 @@ export function LandingPage({ onLaunchPlayer }: LandingPageProps) {
       {/* Strict 3-Zone Top Navigation Bar */}
       <header className="sticky top-0 z-30 border-b border-white/[0.08] bg-[#060608]/85 backdrop-blur-xl">
         <div className="max-w-[1320px] mx-auto flex items-center justify-between gap-8 px-4 sm:px-8 py-4">
-          <a
-            href="#top"
-            className="font-display text-xl font-bold tracking-tight text-white whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 rounded-sm"
-          >
-            Cadence
-          </a>
+          <div className="flex items-center gap-3 shrink-0">
+            <a
+              href="#top"
+              className="font-display text-xl font-bold tracking-tight text-white whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 rounded-sm"
+            >
+              Cadence
+            </a>
+            <span className="text-xs text-zinc-400 whitespace-nowrap">
+              built by{" "}
+              <a
+                href="https://darshitsarma.ai.studio/"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-zinc-200 hover:text-white underline decoration-white/30 underline-offset-2 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 rounded-sm"
+              >
+                Darshit
+              </a>
+            </span>
+          </div>
 
           <nav
             aria-label="Primary navigation"
@@ -457,9 +470,22 @@ export function LandingPage({ onLaunchPlayer }: LandingPageProps) {
       <footer className="border-t border-white/[0.08] bg-black/40">
         <div className="max-w-[1320px] mx-auto px-4 sm:px-8 py-8 flex flex-col md:flex-row md:items-center justify-between gap-6">
           <div className="flex flex-col gap-1.5 max-w-2xl">
-            <span className="font-display text-base font-bold text-white">
-              Cadence
-            </span>
+            <div className="flex items-center gap-3">
+              <span className="font-display text-base font-bold text-white">
+                Cadence
+              </span>
+              <span className="text-xs text-zinc-400 whitespace-nowrap">
+                built by{" "}
+                <a
+                  href="https://darshitsarma.ai.studio/"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-zinc-200 hover:text-white underline decoration-white/30 underline-offset-2 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 rounded-sm"
+                >
+                  Darshit
+                </a>
+              </span>
+            </div>
             <p className="text-xs text-zinc-500 leading-relaxed">
               All music, album artwork, and lyrics remain the property of their
               respective copyright owners. Audio is streamed directly via

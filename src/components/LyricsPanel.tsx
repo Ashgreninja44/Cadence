@@ -381,6 +381,18 @@ export function LyricsPanel({
               iTunes API
             </a>
           </span>
+          <span aria-hidden="true">·</span>
+          <span>
+            built by{" "}
+            <a
+              href="https://darshitsarma.ai.studio/"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-zinc-200 hover:text-white underline decoration-white/25 underline-offset-2"
+            >
+              Darshit
+            </a>
+          </span>
         </div>
       </div>
     </section>

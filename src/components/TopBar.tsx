@@ -33,16 +33,29 @@ export function TopBar({
   return (
     <header className="relative z-30 flex items-center justify-between gap-4 sm:gap-8 px-4 sm:px-8 py-4 border-b border-white/[0.08] bg-black/40 backdrop-blur-xl">
       {/* Zone 1: Brand Wordmark */}
-      <a
-        href="/"
-        onClick={(e) => {
-          e.preventDefault();
-          onGoHome?.();
-        }}
-        className="font-display text-xl font-bold tracking-tight text-white whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 rounded-sm"
-      >
-        Cadence
-      </a>
+      <div className="flex items-center gap-3 shrink-0">
+        <a
+          href="/"
+          onClick={(e) => {
+            e.preventDefault();
+            onGoHome?.();
+          }}
+          className="font-display text-xl font-bold tracking-tight text-white whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 rounded-sm"
+        >
+          Cadence
+        </a>
+        <span className="hidden sm:inline text-xs text-zinc-400 whitespace-nowrap">
+          built by{" "}
+          <a
+            href="https://darshitsarma.ai.studio/"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-zinc-200 hover:text-white underline decoration-white/30 underline-offset-2 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 rounded-sm"
+          >
+            Darshit
+          </a>
+        </span>
+      </div>
 
       {/* Zone 2: Fast iTunes Song Search Bar */}
       <form

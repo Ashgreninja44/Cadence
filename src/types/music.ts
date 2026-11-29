@@ -24,6 +24,7 @@ export interface YouTubeCandidate {
 export interface LyricLine {
   time: number; // seconds
   text: string;
+  isInstrumental?: boolean;
 }
 
 export type LyricsStatus =

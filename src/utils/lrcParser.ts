@@ -31,25 +31,62 @@ export function parseLrc(lrcContent: string): LyricLine[] {
       continue;
     }
 
-    const text = rawLine.replace(TIMESTAMP_REGEX, "").trim();
+    const rawText = rawLine.replace(TIMESTAMP_REGEX, "").trim();
+    const isInstrumental = rawText === "" || rawText === "♪" || rawText === "♫";
+    const text = isInstrumental ? "" : rawText;
+
     for (const time of timestamps) {
-      parsed.push({ time, text });
+      parsed.push({ time, text, isInstrumental });
     }
   }
 
   parsed.sort((a, b) => a.time - b.time);
 
-  // Filter leading/consecutive duplicate empty instrumental markers while preserving meaningful pauses
+  // Case A: Preserve empty timestamped lines as instrumental markers, collapsing consecutive duplicates
   const cleaned: LyricLine[] = [];
   for (let i = 0; i < parsed.length; i++) {
     const item = parsed[i];
-    if (item.text === "" && cleaned.length > 0 && cleaned[cleaned.length - 1].text === "") {
+    if (
+      item.isInstrumental &&
+      cleaned.length > 0 &&
+      cleaned[cleaned.length - 1].isInstrumental
+    ) {
       continue;
     }
     cleaned.push(item);
   }
 
-  return cleaned;
+  if (cleaned.length === 0) return [];
+
+  // Case B: Insert virtual instrumental break (♪) ~2.5s into gaps >= 5.0s between sung lines
+  const withGaps: LyricLine[] = [];
+  for (let i = 0; i < cleaned.length; i++) {
+    const current = cleaned[i];
+    withGaps.push(current);
+
+    const next = cleaned[i + 1];
+    if (next && !current.isInstrumental && !next.isInstrumental) {
+      const gap = next.time - current.time;
+      if (gap >= 5.0) {
+        withGaps.push({
+          time: Number((current.time + 2.5).toFixed(2)),
+          text: "",
+          isInstrumental: true,
+        });
+      }
+    }
+  }
+
+  // Case C: If the first line starts at or after 4.0s, insert an initial ♪ row at 00:00.00
+  if (withGaps[0].time >= 4.0) {
+    if (withGaps[0].isInstrumental) {
+      withGaps[0] = { ...withGaps[0], time: 0 };
+    } else {
+      withGaps.unshift({ time: 0, text: "", isInstrumental: true });
+    }
+  }
+
+  return withGaps;
 }
 
 export function formatTime(seconds: number): string {

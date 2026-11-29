@@ -242,7 +242,17 @@ export function LyricsPanel({
             <div className="flex flex-col gap-5 sm:gap-6 max-w-3xl">
               {syncedLines.map((line, idx) => {
                 const isActive = idx === activeLineIndex;
-                const isInstrumental = line.text.trim() === "";
+                const isPast = activeLineIndex >= 0 && idx < activeLineIndex;
+                const isInstrumental =
+                  Boolean(line.isInstrumental) || line.text.trim() === "";
+
+                const stateClasses = isActive
+                  ? isInstrumental
+                    ? "text-white opacity-100 font-bold drop-shadow-[0_0_20px_rgba(255,255,255,0.55)]"
+                    : "text-white opacity-100 scale-105 font-bold drop-shadow-[0_0_24px_rgba(255,255,255,0.45)]"
+                  : isPast
+                    ? "text-white opacity-100 hover:opacity-90 font-semibold"
+                    : "text-white/35 hover:text-white/80 font-semibold";
 
                 return (
                   <button
@@ -251,19 +261,31 @@ export function LyricsPanel({
                       lineRefs.current[idx] = el;
                     }}
                     type="button"
+                    aria-label={
+                      isInstrumental
+                        ? `Instrumental break at ${formatTime(line.time)}`
+                        : undefined
+                    }
                     onClick={() => {
                       setIsAutoScrollPaused(false);
                       onSeekToLine(line.time);
                     }}
-                    className={`group text-left transition-all duration-300 ease-out origin-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 rounded-lg py-1 ${
-                      isActive
-                        ? "opacity-100 scale-105 text-white font-bold drop-shadow-[0_0_24px_rgba(255,255,255,0.45)]"
-                        : "opacity-40 hover:opacity-85 text-zinc-100 font-semibold"
-                    }`}
+                    className={`group text-left transition-all duration-300 ease-out origin-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 rounded-lg py-1 ${stateClasses}`}
                   >
-                    <span className="block font-display text-2xl sm:text-3xl lg:text-[2.15rem] leading-snug tracking-tight">
-                      {isInstrumental ? "· · ·" : line.text}
-                    </span>
+                    {isInstrumental ? (
+                      <span
+                        className={`inline-block text-[1.25rem] font-bold leading-none select-none ${
+                          isActive ? "note-break-pulse" : ""
+                        }`}
+                        aria-hidden="true"
+                      >
+                        ♪
+                      </span>
+                    ) : (
+                      <span className="block font-display text-2xl sm:text-3xl lg:text-[2.15rem] leading-snug tracking-tight">
+                        {line.text}
+                      </span>
+                    )}
                   </button>
                 );
               })}

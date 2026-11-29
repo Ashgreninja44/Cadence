@@ -106,6 +106,22 @@ input[type="range"].cadence-slider::-moz-range-thumb {
   );
 }
 
+@keyframes noteBreakPulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.72;
+    transform: scale(1.12);
+  }
+}
+
+.note-break-pulse {
+  animation: noteBreakPulse 1.8s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
